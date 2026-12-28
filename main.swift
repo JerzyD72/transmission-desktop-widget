@@ -8,7 +8,8 @@ import SystemConfiguration
 let prefs = UserDefaults.standard
 var server: String? { prefs.string(forKey: "server") }        // np. http://192.168.1.10:9091
 var routerMAC: String? { prefs.string(forKey: "routerMAC") }  // router w sieci domowej
-let maxRows = 8
+let smallestSize = NSSize(width: 240, height: 190)
+let defaultSize = NSSize(width: 320, height: 400)
 
 // MARK: - Czy jesteśmy w domu?
 
@@ -208,8 +209,13 @@ struct WidgetView: View {
             content
         }
         .padding(16)
-        .frame(width: 320, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .overlay(alignment: .bottomTrailing) {  // uchwyt zmiany rozmiaru
+            Circle().trim(from: 0.03, to: 0.22)
+                .stroke(Color.primary.opacity(0.4), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .frame(width: 28, height: 28).padding(6)
+        }
+        .modifier(GlassBackground())
         .contentShape(Rectangle())
         .contextMenu {
             Button("Otwórz Transmission") {
@@ -230,7 +236,7 @@ struct WidgetView: View {
         case .setup(let message):
             if let message { Text(message).font(.caption).foregroundStyle(.red) }
             TextField("Adres, np. 192.168.1.10:9091", text: $address).onSubmit { model.configure(address) }
-            Text("Obecna sieć zostanie zapamiętana jako domowa.").font(.caption).foregroundStyle(.secondary)
+            Text("Obecna sieć zostanie zapamiętana jako domowa.").font(.caption).foregroundStyle(Color.primary.opacity(0.7))
             Button("Zapisz") { model.configure(address) }.disabled(address.isEmpty)
         case .checking: note("Łączenie…")
         case .away: note("Poza siecią domową")
@@ -242,9 +248,20 @@ struct WidgetView: View {
             Button("Połącz", action: submit).disabled(user.isEmpty)
         case .list(let torrents):
             if torrents.isEmpty { note("Brak torrentów") }
-            ForEach(torrents.prefix(maxRows)) { row($0) }
-            if torrents.count > maxRows { note("i jeszcze \(torrents.count - maxRows)") }
+            GeometryReader { g in
+                let n = visibleRows(torrents.count, height: g.size.height)
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(torrents.prefix(n)) { row($0) }
+                    if torrents.count > n { note("i jeszcze \(torrents.count - n)") }
+                }
+            }
         }
+    }
+
+    /// Ile wierszy (42 pkt + 10 odstępu) mieści się w podanej wysokości, z miejscem na "i jeszcze N".
+    func visibleRows(_ count: Int, height: CGFloat) -> Int {
+        let fits = Int((height + 10) / 52)
+        return count <= fits ? count : max(1, Int((height - 16) / 52))
     }
 
     func submit() {
@@ -253,7 +270,7 @@ struct WidgetView: View {
         password = ""
     }
 
-    func note(_ s: String) -> some View { Text(s).font(.callout).foregroundStyle(.secondary) }
+    func note(_ s: String) -> some View { Text(s).font(.callout).foregroundStyle(Color.primary.opacity(0.7)) }
 
     func row(_ t: Torrent) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -261,16 +278,32 @@ struct WidgetView: View {
             // Własny pasek: systemowy szarzeje w nieaktywnym oknie, a to okno zwykle takie jest.
             Capsule().fill(.quaternary).frame(height: 6)
                 .overlay(alignment: .leading) {
-                    Capsule().fill(t.error != 0 ? Color.red : t.done ? .green : .blue)
-                        .frame(width: 288 * min(max(t.percentDone, 0), 1))
+                    GeometryReader { g in
+                        Capsule().fill(t.error != 0 ? Color.red : t.done ? .green : .blue)
+                            .frame(width: g.size.width * min(max(t.percentDone, 0), 1))
+                    }
                 }
             HStack {
                 Text(t.percent)
                 Spacer()
                 Text(t.detail)
             }
-            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            .font(.caption).monospacedDigit().foregroundStyle(Color.primary.opacity(0.7))
         }
+        .frame(height: 42)
+    }
+}
+
+/// Liquid Glass, zgodne z ustawieniami wyglądu w systemie. Przed macOS 26 zwykłe rozmyte tło.
+/// Zawsze ciemne: jasny wariant na ciemnej tapecie wygląda jak szara kartka, a widgety systemowe nie.
+struct GlassBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 28)
+        Group {
+            if #available(macOS 26, *) { content.glassEffect(.regular, in: shape) }
+            else { content.background(.regularMaterial, in: shape) }
+        }
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -278,32 +311,67 @@ struct WidgetView: View {
 
 final class DesktopWindow: NSWindow {
     override var canBecomeKey: Bool { true }  // potrzebne do wpisania hasła
+
+    private var drag: (mouse: NSPoint, frame: NSRect, resize: Bool)?
+    private var dragging = false
+
+    /// Przesuwanie i zmiana rozmiaru. Obsługa jest tutaj, a nie w widoku, bo okno zwykle jest
+    /// nieaktywne i pierwsze kliknięcie nie dociera wtedy do widoku.
+    override func sendEvent(_ e: NSEvent) {
+        let mouse = NSEvent.mouseLocation
+        switch e.type {
+        case .leftMouseDown:
+            dragging = false
+            let p = e.locationInWindow
+            let hit = contentView?.hitTest(p)
+            let inText = hit is NSTextField || hit is NSText
+            drag = inText ? nil : (mouse, frame, p.x > frame.width - 28 && p.y < 28)
+        case .leftMouseDragged:
+            guard let drag else { break }
+            let dx = mouse.x - drag.mouse.x, dy = mouse.y - drag.mouse.y
+            guard dragging || hypot(dx, dy) > 3 else { return }
+            dragging = true
+            var f = drag.frame
+            if drag.resize {
+                f.size = NSSize(width: max(smallestSize.width, f.width + dx), height: max(smallestSize.height, f.height - dy))
+                f.origin.y = drag.frame.maxY - f.height  // górny róg zostaje w miejscu
+            } else {
+                f.origin.x += dx
+                f.origin.y += dy
+            }
+            setFrame(f, display: true)
+            return
+        case .leftMouseUp:
+            if dragging { prefs.set(NSStringFromRect(frame), forKey: "frame") }
+            drag = nil
+            dragging = false
+        default: break
+        }
+        super.sendEvent(e)
+    }
 }
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
     var window: DesktopWindow!
-    var topLeft = NSPoint.zero
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let host = NSHostingController(rootView: WidgetView(model: model))
-        host.sizingOptions = .preferredContentSize
+        host.sizingOptions = []
         window = DesktopWindow(contentViewController: host)
         window.styleMask = .borderless
         window.isOpaque = false
         window.backgroundColor = .clear
         window.level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        window.isMovableByWindowBackground = true
 
         let screen = NSScreen.main!.visibleFrame
-        topLeft = NSPoint(x: screen.maxX - 340, y: screen.maxY - 20)
-        if let s = prefs.string(forKey: "topLeft") {
-            let p = NSPointFromString(s)
-            if NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(p) }) { topLeft = p }
-        }
-        window.setFrameTopLeftPoint(topLeft)
-        window.delegate = self
+        var f = NSRect(x: screen.maxX - defaultSize.width - 20, y: screen.maxY - defaultSize.height - 20,
+                       width: defaultSize.width, height: defaultSize.height)
+        if let saved = prefs.string(forKey: "frame").map(NSRectFromString),
+           saved.width >= smallestSize.width, saved.height >= smallestSize.height,
+           NSScreen.screens.contains(where: { $0.visibleFrame.intersects(saved) }) { f = saved }
+        window.setFrame(f, display: true)
         window.orderFront(nil)
         addEditMenu()
         Task { await model.run() }
@@ -320,15 +388,6 @@ final class DesktopWindow: NSWindow {
         item.submenu = edit
         NSApp.mainMenu = NSMenu()
         NSApp.mainMenu?.addItem(item)
-    }
-
-    // Lista rośnie w dół: górny róg zostaje w miejscu.
-    func windowDidResize(_ n: Notification) { window.setFrameTopLeftPoint(topLeft) }
-
-    func windowDidMove(_ n: Notification) {
-        guard NSEvent.pressedMouseButtons != 0 else { return }
-        topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
-        prefs.set(NSStringFromPoint(topLeft), forKey: "topLeft")
     }
 }
 
